@@ -10,8 +10,8 @@ android {
         applicationId = "com.qiuzh.deepseekchat"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.2.4"
+        versionCode = 16
+        versionName = "0.2.5"
     }
 
     buildTypes {
@@ -65,5 +65,6 @@ val verifyWebAssets by tasks.registering {
 tasks.named("preBuild") {
     dependsOn(verifyWebAssets)
 }
+
 
 

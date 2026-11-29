@@ -89,6 +89,15 @@ public class MainActivity extends Activity {
     private Uri pendingCameraUri;
 
     private byte[] pendingDocumentBytes;
+    /** 流式导出：正在写入的临时文件（历史 ZIP 可能几十 MB，不能整包 base64） */
+    private File exportTempFile;
+    /** 已写完、等待用户「另存为」的临时文件 */
+    private File pendingExportFile;
+    private String pendingExportMime;
+    private FileOutputStream exportStream;
+    private final Object exportLock = new Object();
+    private final java.util.concurrent.ExecutorService exportExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
     private long lastBackPress;
     private final java.util.concurrent.ExecutorService fileCopyExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -865,8 +874,12 @@ public class MainActivity extends Activity {
 
     /**
      * 前端的"导出历史"用 blob: URL + <a download> 触发下载，WebView 的
-     * DownloadListener 拿不到字节流，所以把 blob 读成 base64 交给原生，
-     * 再由原生走系统「另存为」。
+     * DownloadListener 拿不到字节流，所以由原生接住再走系统「另存为」。
+     *
+     * 注意：历史里带图片时 ZIP 可能几十 MB。旧实现是把整个 Blob 读成 data URL
+     * （base64）再一次性传给原生，峰值内存约为文件的 3~4 倍，会直接把 WebView
+     * 渲染进程 OOM 掉（表现为导出无反应/闪退，且之后再也导不出来）。
+     * 现在改为 256KB 分块：逐片转 base64 → 原生追加写入缓存文件 → 最后流式拷到用户选定位置。
      */
     private class BlobAwareDownloadListener implements DownloadListener {
         @Override
@@ -886,17 +899,59 @@ public class MainActivity extends Activity {
 
     private void saveBlobToDocument(String blobUrl, String fileName, String mimeType) {
         String js = "(function(){"
+                + "var CHUNK=262144;"
                 + "fetch(" + JSONObject.quote(blobUrl) + ")"
                 + ".then(function(r){return r.blob();})"
                 + ".then(function(b){"
-                + "  var fr=new FileReader();"
-                + "  fr.onload=function(){var s=String(fr.result);var i=s.indexOf(',');"
-                + "    DSNative.saveBase64(" + JSONObject.quote(fileName) + ","
-                + JSONObject.quote(mimeType) + ",s.substring(i+1));};"
-                + "  fr.readAsDataURL(b);"
-                + "}).catch(function(e){console.log('blob export failed',e);});"
+                + "  var name=" + JSONObject.quote(fileName) + ",mime=" + JSONObject.quote(mimeType) + ";"
+                + "  if(!(window.DSNative&&DSNative.beginExport)){"
+                // 极旧系统兜底：仍走整包 base64（体积小时可用）
+                + "    var fr=new FileReader();"
+                + "    fr.onload=function(){var s=String(fr.result);DSNative.saveBase64(name,mime,s.substring(s.indexOf(',')+1));};"
+                + "    fr.onerror=function(e){console.log('export fallback failed',e);};"
+                + "    fr.readAsDataURL(b);return;"
+                + "  }"
+                + "  if(!DSNative.beginExport(name,mime)){return;}"
+                + "  var start=0;"
+                + "  function next(){"
+                + "    if(start>=b.size){DSNative.finishExport();return;}"
+                + "    var end=Math.min(start+CHUNK,b.size);"
+                + "    var fr=new FileReader();"
+                + "    fr.onload=function(){"
+                + "      var s=String(fr.result);var i=s.indexOf(',');"
+                + "      var ok=DSNative.appendExportChunk(s.substring(i+1));"
+                + "      if(!ok){try{DSNative.abortExport();}catch(_){}return;}"
+                + "      start=end;next();"
+                + "    };"
+                + "    fr.onerror=function(e){console.log('export chunk failed',e);try{DSNative.abortExport();}catch(_){}};"
+                + "    fr.readAsDataURL(b.slice(start,end));"
+                + "  }"
+                + "  next();"
+                + "}).catch(function(e){console.log('blob export failed',e);try{DSNative.abortExport();}catch(_){}});"
                 + "})()";
         webView.evaluateJavascript(js, null);
+    }
+
+    /** 关闭并删除未写完的导出临时文件（调用方需持有 exportLock）。 */
+    private void abortExportLocked() {
+        if (exportStream != null) {
+            try {
+                exportStream.close();
+            } catch (IOException ignored) {
+            }
+            exportStream = null;
+        }
+        if (exportTempFile != null) {
+            if (exportTempFile.exists()) {
+                exportTempFile.delete();
+            }
+            exportTempFile = null;
+        }
+        if (pendingExportFile != null && pendingExportFile.exists()) {
+            pendingExportFile.delete();
+        }
+        pendingExportFile = null;
+        pendingExportMime = null;
     }
 
     @Override
@@ -938,6 +993,41 @@ public class MainActivity extends Activity {
         }
 
         if (requestCode == REQ_CREATE_DOCUMENT) {
+            // 优先处理流式导出产生的临时文件（大文件），整包 base64 路径只作兼容保留。
+            File temp;
+            synchronized (exportLock) {
+                temp = pendingExportFile;
+                pendingExportFile = null;
+            }
+            if (temp != null) {
+                if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                    Uri target = data.getData();
+                    exportExecutor.execute(() -> {
+                        boolean ok = false;
+                        try (InputStream in = new FileInputStream(temp);
+                             OutputStream out = getContentResolver().openOutputStream(target)) {
+                            if (out != null) {
+                                byte[] buffer = new byte[256 * 1024];
+                                int read;
+                                while ((read = in.read(buffer)) > 0) {
+                                    out.write(buffer, 0, read);
+                                }
+                                out.flush();
+                                ok = true;
+                            }
+                        } catch (Exception e) {
+                            ok = false;
+                        }
+                        final boolean saved = ok;
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                saved ? "已保存" : "保存失败", Toast.LENGTH_SHORT).show());
+                        temp.delete();
+                    });
+                } else {
+                    temp.delete();
+                }
+                return;
+            }
             if (resultCode == RESULT_OK && data != null && data.getData() != null
                     && pendingDocumentBytes != null) {
                 try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
@@ -1095,6 +1185,122 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        /** 流式导出第 1 步：创建缓存临时文件。返回 false 表示已有导出在进行或创建失败。 */
+        @android.webkit.JavascriptInterface
+        public boolean beginExport(String fileName, String mimeType) {
+            synchronized (exportLock) {
+                abortExportLocked();
+                try {
+                    File dir = new File(getCacheDir(), "exports");
+                    if (!dir.isDirectory() && !dir.mkdirs()) {
+                        return false;
+                    }
+                    // 清理超过 1 小时的旧临时文件，避免长期占用缓存
+                    File[] old = dir.listFiles();
+                    if (old != null) {
+                        long cutoff = System.currentTimeMillis() - 60 * 60 * 1000L;
+                        for (File item : old) {
+                            if (item.lastModified() < cutoff) {
+                                item.delete();
+                            }
+                        }
+                    }
+                    String safe = (fileName == null || fileName.isEmpty()) ? "export.bin" : fileName;
+                    safe = safe.replaceAll("[\\\\/:*?\"<>|]", "_");
+                    if (safe.length() > 80) {
+                        safe = safe.substring(safe.length() - 80);
+                    }
+                    File temp = new File(dir, safe);
+                    if (temp.exists() && !temp.delete()) {
+                        return false;
+                    }
+                    exportStream = new FileOutputStream(temp);
+                    exportTempFile = temp;
+                    pendingExportMime = (mimeType == null || mimeType.isEmpty())
+                            ? "application/zip" : mimeType;
+                    return true;
+                } catch (Exception e) {
+                    abortExportLocked();
+                    return false;
+                }
+            }
+        }
+
+        /** 流式导出第 2 步：追加一片 base64（约 256KB 原始字节）。 */
+        @android.webkit.JavascriptInterface
+        public boolean appendExportChunk(String base64Chunk) {
+            if (base64Chunk == null) {
+                return false;
+            }
+            byte[] bytes;
+            try {
+                bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            synchronized (exportLock) {
+                if (exportStream == null) {
+                    return false;
+                }
+                try {
+                    exportStream.write(bytes);
+                    return true;
+                } catch (IOException e) {
+                    abortExportLocked();
+                    return false;
+                }
+            }
+        }
+
+        /** 流式导出第 3 步：关闭临时文件并弹出系统「另存为」。 */
+        @android.webkit.JavascriptInterface
+        public void finishExport() {
+            synchronized (exportLock) {
+                try {
+                    if (exportStream != null) {
+                        exportStream.flush();
+                        exportStream.close();
+                    }
+                } catch (IOException ignored) {
+                } finally {
+                    exportStream = null;
+                }
+                pendingExportFile = exportTempFile;
+                exportTempFile = null;
+            }
+            File temp;
+            String mime;
+            synchronized (exportLock) {
+                temp = pendingExportFile;
+                mime = pendingExportMime;
+            }
+            if (temp == null || !temp.isFile() || temp.length() == 0) {
+                abortExport();
+                return;
+            }
+            runOnUiThread(() -> {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(mime == null || mime.isEmpty() ? "application/zip" : mime);
+                intent.putExtra(Intent.EXTRA_TITLE, temp.getName());
+                try {
+                    startActivityForResult(intent, REQ_CREATE_DOCUMENT);
+                } catch (ActivityNotFoundException e) {
+                    Toast.makeText(MainActivity.this, "没有文件管理器可用",
+                            Toast.LENGTH_SHORT).show();
+                    abortExport();
+                }
+            });
+        }
+
+        /** 流式导出失败/取消时清理临时文件。 */
+        @android.webkit.JavascriptInterface
+        public void abortExport() {
+            synchronized (exportLock) {
+                abortExportLocked();
+            }
+        }
     }
 
     /**
@@ -1239,6 +1445,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         fileCopyExecutor.shutdownNow();
+        exportExecutor.shutdownNow();
+        synchronized (exportLock) {
+            abortExportLocked();
+        }
         if (webView != null) {
             webView.destroy();
             webView = null;
@@ -1246,3 +1456,4 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 }
+
